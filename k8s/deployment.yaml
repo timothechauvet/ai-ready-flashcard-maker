@@ -14,6 +14,14 @@ spec:
       labels:
         app: yasssf-frontend
     spec:
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: DoNotSchedule
+          nodeTaintsPolicy: Honor
+          labelSelector:
+            matchLabels:
+              app: yasssf-frontend
       containers:
         - name: yasssf-frontend
           image: yasssf-frontend:latest
