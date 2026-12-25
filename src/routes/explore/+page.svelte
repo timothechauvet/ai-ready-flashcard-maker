@@ -53,8 +53,10 @@
 		currentSubfolder?.categories.find(cat => cat.category === selectedCategory) ?? null
 	);
 
+	let namedCollections = $derived(collections.filter(c => c.folder !== 'Other'));
+
 	let otherDecks = $derived(
-		collections.filter(c => c.folder !== 'German').flatMap(c =>
+		collections.filter(c => c.folder === 'Other').flatMap(c =>
 			c.subfolders.flatMap(sf =>
 				sf.categories.flatMap(cat => cat.decks)
 			)
@@ -208,16 +210,21 @@
 			</nav>
 		{/if}
 
-		<!-- Level 0: Root — show all folders -->
+		<!-- Level 0: Root — show all collections (each opens its overview page before running) -->
 		{#if !selectedFolder}
 			<div class="folder-grid" in:fade>
-				{#each collections.filter(c => c.folder === 'German') as folder}
+				{#each namedCollections as folder}
 					{@const stats = getFolderStats(folder)}
-					<button class="folder-tile" onclick={() => navigateToFolder(folder.folder)}>
-						<div class="folder-tile-icon">🇩🇪</div>
+					<a href={`${base}/collections/${encodeURIComponent(folder.folder)}`} class="folder-tile">
+						<div class="folder-tile-icon">{folder.folder === 'German' ? '🇩🇪' : '📚'}</div>
 						<div class="folder-tile-info">
 							<h3>{folder.folder}</h3>
-							<p class="text-muted">{folder.subfolders.length} levels • {stats.deckCount} decks • {stats.total} cards</p>
+							<p class="text-muted">
+								{#if folder.subfolders.some(sf => sf.level || sf.subfolder)}
+									{folder.subfolders.length} levels •
+								{/if}
+								{stats.deckCount} {stats.deckCount === 1 ? 'deck' : 'decks'} • {stats.total} cards
+							</p>
 						</div>
 						<div class="folder-tile-progress">
 							<div class="mini-progress-track">
@@ -226,7 +233,7 @@
 							<span class="folder-percent">{stats.percent}%</span>
 						</div>
 						<div class="folder-tile-arrow">›</div>
-					</button>
+					</a>
 				{/each}
 
 				{#if otherDecks.length > 0}

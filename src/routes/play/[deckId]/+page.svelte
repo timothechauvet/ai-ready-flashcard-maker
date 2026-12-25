@@ -1,7 +1,7 @@
 <script lang="ts">
 	import { browser } from '$app/environment';
 	import { page } from '$app/stores';
-	import { getDeckById, type Flashcard } from '$lib/deck_loader';
+	import { getDeckById, getDeckDefinitionById, type Flashcard } from '$lib/deck_loader';
 	import { onMount, tick } from 'svelte';
 	import { fade } from 'svelte/transition';
 	import { base } from '$app/paths';
@@ -14,6 +14,8 @@
 
 	// Flashcard state
 	let cards = $state<Flashcard[]>([]);
+	let deckTitle = $state('');
+	let deckDescription = $state('');
 	let isLoading = $state(true);
 	let loadError = $state('');
 	let activeIndices = $state<number[]>([]);
@@ -77,14 +79,19 @@
 		isLoading = true;
 		loadError = '';
 
-		let loadedCards = getDeckById(deckId);
+		let loadedDeck = getDeckDefinitionById(deckId);
+		let loadedCards = loadedDeck?.cards ?? getDeckById(deckId);
 		
 		if (loadedCards.length > 0) {
 			cards = loadedCards;
+			deckTitle = loadedDeck?.title ?? '';
+			deckDescription = loadedDeck?.description ?? '';
 			activeIndices = loadedCards.map((_, i) => i);
 			displayActivePointer = 0;
 			isLoading = false;
 		} else {
+			deckTitle = '';
+			deckDescription = '';
 			// Fetch from backend
 			fetch(`${API_BASE}/decks/${deckId}`)
 				.then(res => {
@@ -93,6 +100,8 @@
 				})
 				.then(data => {
 					cards = data.cards || [];
+					deckTitle = data.title || '';
+					deckDescription = data.description || '';
 					activeIndices = cards.map((_, i) => i);
 					displayActivePointer = 0;
 					isLoading = false;
@@ -311,7 +320,7 @@
 </script>
 
 <svelte:head>
-	<title>Play Flashcards - YASSSF</title>
+	<title>{deckTitle ? `${deckTitle} - YASSSF` : 'Play Flashcards - YASSSF'}</title>
 </svelte:head>
 
 {#if isLoading}
@@ -487,6 +496,17 @@
 				<button class="action-btn correct-btn" onclick={handleSwipeRight}> ✓ I know </button>
 			</div>
 		</div>
+
+		{#if deckTitle || deckDescription}
+			<footer class="deck-meta-footer">
+				{#if deckTitle}
+					<span class="deck-meta-title">{deckTitle}</span>
+				{/if}
+				{#if deckDescription}
+					<span class="deck-meta-desc">{deckDescription}</span>
+				{/if}
+			</footer>
+		{/if}
 	</div>
 {/if}
 
@@ -781,5 +801,29 @@
 
 	.correct-btn:hover {
 		background-color: #6ee7b7;
+	}
+
+	.deck-meta-footer {
+		width: 100%;
+		margin-top: 1.5rem;
+		padding-top: 0.75rem;
+		border-top: 1px solid var(--border-color);
+		display: flex;
+		flex-direction: column;
+		align-items: center;
+		text-align: center;
+		gap: 0.15rem;
+		color: var(--text-muted);
+		opacity: 0.8;
+	}
+
+	.deck-meta-title {
+		font-size: 0.8rem;
+		font-weight: 600;
+	}
+
+	.deck-meta-desc {
+		font-size: 0.74rem;
+		line-height: 1.35;
 	}
 </style>

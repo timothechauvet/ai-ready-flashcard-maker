@@ -21,6 +21,7 @@ from typing import Optional
 import yaml
 from fastapi import FastAPI, UploadFile, File, Form, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel
 
 # ---------------------------------------------------------------------------
 # Config
@@ -439,6 +440,140 @@ async def import_deck(
         "title": final_title,
         "card_count": len(cards),
         "message": f'Successfully imported "{final_title}" with {len(cards)} cards',
+    }
+
+
+def _parse_and_validate_yaml_cards(yaml_text: str):
+    """Parse YAML content and return (cards, meta_dict) or raise HTTPException(400)."""
+    try:
+        data = yaml.safe_load(yaml_text)
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=f"Invalid YAML parsing error: {e}")
+
+    cards = []
+    meta = {}
+
+    if isinstance(data, list):
+        cards = data
+    elif isinstance(data, dict):
+        if "cards" not in data or not isinstance(data["cards"], list):
+            raise HTTPException(status_code=400, detail="YAML dictionary must contain a 'cards' list")
+        cards = data["cards"]
+        meta = data
+    else:
+        raise HTTPException(status_code=400, detail="YAML must be a list of flashcards or a dictionary with metadata and 'cards'")
+
+    if not cards:
+        raise HTTPException(status_code=400, detail="Deck must contain at least one card")
+
+    for i, item in enumerate(cards):
+        if not isinstance(item, dict):
+            raise HTTPException(status_code=400, detail=f"Card {i} is not an object")
+        if "indication" not in item or "result" not in item:
+            raise HTTPException(status_code=400, detail=f'Card {i} missing "indication" or "result"')
+
+    return cards, meta
+
+
+class CollectionDeckInput(BaseModel):
+    title: str = ""
+    category: str = ""
+    description: str = ""
+    yaml_content: str
+
+
+class CollectionImportRequest(BaseModel):
+    folder: str
+    author: str = ""
+    organization: str = ""
+    decks: list[CollectionDeckInput]
+
+
+# ---------------------------------------------------------------------------
+# POST /decks/import-collection — upload multiple decks into a collection
+# ---------------------------------------------------------------------------
+@app.post("/decks/import-collection")
+async def import_collection(payload: CollectionImportRequest):
+    global _last_import_ts
+
+    now = time.time()
+    elapsed = now - _last_import_ts
+    if elapsed < COOLDOWN_SECONDS:
+        remaining = int(COOLDOWN_SECONDS - elapsed)
+        raise HTTPException(
+            status_code=429,
+            detail=f"Import cooldown active. Try again in {remaining}s.",
+        )
+
+    final_folder = _clean_path(payload.folder.strip())
+    if not final_folder:
+        raise HTTPException(status_code=400, detail="Collection name is required")
+
+    if not payload.decks:
+        raise HTTPException(status_code=400, detail="At least one deck is required")
+    if len(payload.decks) > 25:
+        raise HTTPException(status_code=400, detail="Maximum 25 decks per collection import")
+
+    total_bytes = sum(len(d.yaml_content.encode("utf-8")) for d in payload.decks)
+    if total_bytes > MAX_UPLOAD_BYTES:
+        raise HTTPException(status_code=413, detail="Total collection content exceeds 2 MB limit")
+
+    prepared = []
+    for idx, deck_input in enumerate(payload.decks, start=1):
+        cards, meta = _parse_and_validate_yaml_cards(deck_input.yaml_content)
+        final_title = (
+            deck_input.title.strip()
+            or str(meta.get("title", "")).strip()
+            or str(meta.get("name", "")).strip()
+            or f"{final_folder} • Deck {idx}"
+        )
+        description = (
+            deck_input.description.strip()
+            or str(meta.get("description", "")).strip()
+            or f"{len(cards)} cards • Uploaded deck"
+        )
+        final_category = _clean_path(
+            deck_input.category.strip()
+            or str(meta.get("category", "")).strip()
+            or str(meta.get("path", "")).strip()
+        ) or None
+        deck_id = f"user-{uuid.uuid4().hex[:12]}"
+        prepared.append((deck_id, final_title, description, final_category, cards))
+
+    final_author = payload.author.strip() or None
+    final_org = payload.organization.strip() or None
+
+    conn = _get_db()
+    for deck_id, final_title, description, final_category, cards in prepared:
+        conn.execute(
+            """INSERT INTO decks (id, title, description, folder, subfolder, category, cards_json, source, author, organization)
+               VALUES (?, ?, ?, ?, ?, ?, ?, 'upload', ?, ?)""",
+            (
+                deck_id,
+                final_title,
+                description,
+                final_folder,
+                None,
+                final_category,
+                json.dumps(cards),
+                final_author,
+                final_org,
+            ),
+        )
+    conn.commit()
+    conn.close()
+
+    _last_import_ts = now
+    total_cards = sum(len(cards) for _, _, _, _, cards in prepared)
+    return {
+        "folder": final_folder,
+        "deck_count": len(prepared),
+        "total_cards": total_cards,
+        "decks": [
+            {"id": deck_id, "title": final_title, "card_count": len(cards)}
+            for deck_id, final_title, _, _, cards in prepared
+        ],
+        "message": f'Successfully imported collection "{final_folder}" ({len(prepared)} decks, {total_cards} cards)',
     }
 
 

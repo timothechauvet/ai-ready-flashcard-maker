@@ -136,7 +136,9 @@ const legacyDeckDefinitions: DeckDefinition[] = [
 
 export const publicDecks: DeckDefinition[] = [...germanDeckDefinitions, ...legacyDeckDefinitions];
 
-export function getDeckById(deckId: string): Flashcard[] { return publicDecks.find((deck) => deck.id === deckId)?.cards ?? []; }
+export function getDeckDefinitionById(deckId: string): DeckDefinition | undefined { return publicDecks.find((deck) => deck.id === deckId); }
+
+export function getDeckById(deckId: string): Flashcard[] { return getDeckDefinitionById(deckId)?.cards ?? []; }
 
 export function getGermanDeckDefinitions(): DeckDefinition[] { return germanDeckDefinitions; }
 
