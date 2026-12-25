@@ -40,11 +40,14 @@
 				errorMsg = 'Please paste some YAML content.';
 				return;
 			}
-			// Remove any markdown code fences like ```yaml or ```
-			yamlContent = rawYamlText
-				.split('\n')
-				.filter(line => !line.trim().startsWith('```'))
-				.join('\n');
+			// Extract YAML from a markdown code fence if present (handles chatty AI intro/outro)
+			const fenceMatch = rawYamlText.match(/```(?:ya?ml)?\s*\n([\s\S]*?)```/i);
+			yamlContent = fenceMatch
+				? fenceMatch[1]
+				: rawYamlText
+						.split('\n')
+						.filter(line => !line.trim().startsWith('```'))
+						.join('\n');
 			defaultTitle = 'Pasted Deck';
 		}
 
@@ -123,19 +126,22 @@
 		}
 	}
 
-	const aiPrompt = `Act as an expert educator. Generate a high-quality flashcard deck in YAML format.
-The output must be a valid YAML list of objects with these exact fields:
-- indication: (string, required) The question or front side of the card.
-- result: (string, required) The answer, meaning, or back side of the card.
-- picture_url: (string, optional) A direct URL to a relevant image.
+	const aiPrompt = `Create a flashcard deck in YAML format about the topic below.
 
-Example format:
+Strict rules:
+1. Output ONLY raw YAML. No intro text, no explanation, no closing remarks.
+2. Output a YAML list of 15 to 20 cards.
+3. Every card MUST have only these two fields:
+   - indication: short question or prompt (front of card)
+   - result: concise answer, max 1-2 short sentences (back of card)
+4. Always wrap EVERY value in double quotes "...". Never use double quotes inside a value (use single quotes instead).
+5. Do not include any extra fields, comments, or nested lists.
+
+Example:
 - indication: "What is the capital of Japan?"
   result: "Tokyo"
-- indication: "What does HTML stand for?"
-  result: "HyperText Markup Language"
-
-Ensure the YAML is clean and correctly indented.
+- indication: "In what year did the Berlin Wall fall?"
+  result: "1989"
 
 Topic: `;
 
