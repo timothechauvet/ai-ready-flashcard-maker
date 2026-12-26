@@ -10,7 +10,10 @@ const config = {
 		// adapter-auto only supports some environments, see https://svelte.dev/docs/kit/adapter-auto for a list.
 		// If your environment is not supported, or you settled on a specific environment, switch out the adapter.
 		// See https://svelte.dev/docs/kit/adapters for more information about adapters.
-		adapter: adapter()
+		adapter: adapter(),
+		// Absolute asset/base URLs: the SW serves the cached /app-shell document for ANY route
+		// (e.g. /play/x), and relative "./_app/..." would resolve against that route and 404.
+		paths: { relative: false }
 	}
 };
 
