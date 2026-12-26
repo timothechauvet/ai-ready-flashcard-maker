@@ -3,38 +3,14 @@
 	import { browser } from '$app/environment';
 	import { page } from '$app/stores';
 	import { onMount } from 'svelte';
-	import { env } from '$env/dynamic/public';
 	import { fade } from 'svelte/transition';
-
-	const API_BASE = env.PUBLIC_API_URL || 'https://api.yasssf.com';
-
-	type DeckMeta = {
-		id: string;
-		title: string;
-		description: string;
-		author: string | null;
-		organization: string | null;
-		part: number | null;
-		card_count: number;
-	};
-
-	type CategoryGroup = {
-		category: string;
-		decks: DeckMeta[];
-	};
-
-	type SubfolderGroup = {
-		subfolder: string;
-		level: string;
-		categories: CategoryGroup[];
-		total_cards: number;
-	};
-
-	type FolderGroup = {
-		folder: string;
-		subfolders: SubfolderGroup[];
-		total_cards: number;
-	};
+	import {
+		buildCollectionsFromOfflineDecks,
+		getOfflineDecksByFolder,
+		type FolderGroup
+	} from '$lib/offline_store';
+	import { API_BASE, offlineState, type DeckDownloadTarget } from '$lib/offline_state.svelte';
+	import DownloadButton from '$lib/components/DownloadButton.svelte';
 
 	type ProgressMap = Record<string, { correct: number; total: number }>;
 
@@ -43,6 +19,7 @@
 	let collection = $state<FolderGroup | null>(null);
 	let isLoading = $state(true);
 	let loadError = $state('');
+	let isOfflineFallback = $state(false);
 	let selectedSubfolder = $state<string | null>(null);
 	let progressMap = $state<ProgressMap>({});
 
@@ -52,6 +29,10 @@
 					sf.categories.flatMap((cat) =>
 						cat.decks.map((deck) => ({
 							...deck,
+							folder: collection?.folder || folderParam,
+							subfolder: sf.subfolder,
+							level: sf.level,
+							category: cat.category,
 							subfolderLabel: sf.level || sf.subfolder || '',
 							categoryLabel: cat.category && cat.category !== 'general' ? cat.category : ''
 						}))
@@ -91,7 +72,74 @@
 		allDecks.find((d) => (progressMap[d.id]?.correct ?? 0) < d.card_count) ?? allDecks[0] ?? null
 	);
 
+	const visibleDownloadTargets = $derived<DeckDownloadTarget[]>(
+		visibleDecks.map((d) => ({
+			id: d.id,
+			title: d.title,
+			description: d.description,
+			folder: d.folder,
+			subfolder: d.subfolder,
+			level: d.level,
+			category: d.category,
+			part: d.part,
+			author: d.author,
+			organization: d.organization
+		}))
+	);
+
+	const activeDownloadKey = $derived(
+		selectedSubfolder
+			? `collection:${collection?.folder ?? folderParam}:${selectedSubfolder}`
+			: `collection:${collection?.folder ?? folderParam}`
+	);
+
+	const activeDownloadLabel = $derived(
+		selectedSubfolder ? `Download ${selectedSubfolder}` : 'Download Collection'
+	);
+
+	function loadProgress(match: FolderGroup) {
+		if (!browser) return;
+		const nextMap: ProgressMap = {};
+		for (const sf of match.subfolders) {
+			for (const cat of sf.categories) {
+				for (const deck of cat.decks) {
+					const raw = localStorage.getItem(`yasssf-progress:${deck.id}`);
+					const parsed = raw ? JSON.parse(raw) : null;
+					nextMap[deck.id] = {
+						correct: Math.min(deck.card_count, parsed?.correctCount ?? 0),
+						total: deck.card_count
+					};
+				}
+			}
+		}
+		progressMap = nextMap;
+	}
+
 	onMount(async () => {
+		await offlineState.init();
+
+		const loadOfflineFallback = async () => {
+			const saved = await getOfflineDecksByFolder(folderParam);
+			const built = buildCollectionsFromOfflineDecks(saved);
+			const match = built.find((c) => c.folder === folderParam) ?? null;
+			if (match) {
+				collection = match;
+				isOfflineFallback = true;
+				loadProgress(match);
+				return true;
+			}
+			return false;
+		};
+
+		if (browser && !navigator.onLine) {
+			const found = await loadOfflineFallback();
+			if (!found) {
+				loadError = `No offline decks saved for "${folderParam}" yet.`;
+			}
+			isLoading = false;
+			return;
+		}
+
 		try {
 			const res = await fetch(`${API_BASE}/collections`);
 			if (!res.ok) throw new Error(`API error: ${res.status}`);
@@ -99,30 +147,20 @@
 			const match = collections.find((c) => c.folder === folderParam) ?? null;
 
 			if (!match) {
-				loadError = `Collection "${folderParam}" not found.`;
+				const foundOffline = await loadOfflineFallback();
+				if (!foundOffline) {
+					loadError = `Collection "${folderParam}" not found.`;
+				}
 				return;
 			}
 
 			collection = match;
-
-			if (browser) {
-				const nextMap: ProgressMap = {};
-				for (const sf of match.subfolders) {
-					for (const cat of sf.categories) {
-						for (const deck of cat.decks) {
-							const raw = localStorage.getItem(`yasssf-progress:${deck.id}`);
-							const parsed = raw ? JSON.parse(raw) : null;
-							nextMap[deck.id] = {
-								correct: Math.min(deck.card_count, parsed?.correctCount ?? 0),
-								total: deck.card_count
-							};
-						}
-					}
-				}
-				progressMap = nextMap;
-			}
+			loadProgress(match);
 		} catch (e: unknown) {
-			loadError = (e as Error).message || 'Could not load collection.';
+			const foundOffline = await loadOfflineFallback();
+			if (!foundOffline) {
+				loadError = (e as Error).message || 'Could not load collection.';
+			}
 		} finally {
 			isLoading = false;
 		}
@@ -154,6 +192,14 @@
 	{:else}
 		<!-- Collection Overview Header (before running decks) -->
 		<div class="card overview-card" in:fade>
+			{#if isOfflineFallback}
+				<div class="offline-pill-note">Offline copy — showing saved decks in this collection</div>
+			{/if}
+
+			{#if offlineState.lastError}
+				<div class="offline-alert" role="alert">{offlineState.lastError}</div>
+			{/if}
+
 			<div class="overview-top">
 				<div>
 					<h2 style="margin-bottom: 0.25rem;">{collection.folder}</h2>
@@ -161,11 +207,20 @@
 						{stats.deckCount} {stats.deckCount === 1 ? 'deck' : 'decks'} • {stats.total} cards
 					</p>
 				</div>
-				{#if nextDeckToStudy}
-					<a href={`${base}/play/${nextDeckToStudy.id}`} class="btn btn-primary">
-						{stats.correct > 0 ? 'Continue Collection ›' : 'Start Collection ›'}
-					</a>
-				{/if}
+				<div class="overview-actions">
+					<DownloadButton
+						mode="batch"
+						batchKey={activeDownloadKey}
+						batchTargets={visibleDownloadTargets}
+						label={activeDownloadLabel}
+						savedLabel={selectedSubfolder ? `${selectedSubfolder} Saved` : 'Collection Saved'}
+					/>
+					{#if nextDeckToStudy}
+						<a href={`${base}/play/${nextDeckToStudy.id}`} class="btn btn-primary">
+							{stats.correct > 0 ? 'Continue Collection ›' : 'Start Collection ›'}
+						</a>
+					{/if}
+				</div>
 			</div>
 
 			<div class="overview-progress">
@@ -228,7 +283,25 @@
 								<div class="mini-progress-fill" style={`width: ${pct}%`}></div>
 							</div>
 						</div>
-						<a href={`${base}/play/${deck.id}`} class="btn btn-primary">Play</a>
+						<div class="deck-action-btns">
+							<DownloadButton
+								mode="deck"
+								deck={{
+									id: deck.id,
+									title: deck.title,
+									description: deck.description,
+									folder: deck.folder,
+									subfolder: deck.subfolder,
+									level: deck.level,
+									category: deck.category,
+									part: deck.part,
+									author: deck.author,
+									organization: deck.organization
+								}}
+								compact
+							/>
+							<a href={`${base}/play/${deck.id}`} class="btn btn-primary">Play</a>
+						</div>
 					</div>
 				</div>
 			{/each}
@@ -283,6 +356,34 @@
 		align-items: center;
 		gap: 1rem;
 		flex-wrap: wrap;
+	}
+
+	.overview-actions {
+		display: flex;
+		align-items: center;
+		gap: 0.6rem;
+		flex-wrap: wrap;
+	}
+
+	.offline-pill-note {
+		display: inline-block;
+		width: fit-content;
+		padding: 0.3rem 0.7rem;
+		border-radius: 999px;
+		background: var(--surface-color);
+		color: var(--accent-color);
+		font-size: 0.8rem;
+		font-weight: 600;
+		border: 1px solid var(--border-color);
+	}
+
+	.offline-alert {
+		background: #fee2e2;
+		color: #b91c1c;
+		border: 1px solid #fca5a5;
+		border-radius: 0.65rem;
+		padding: 0.65rem 0.85rem;
+		font-size: 0.84rem;
 	}
 
 	.overview-progress {
@@ -390,8 +491,14 @@
 	.deck-actions {
 		display: flex;
 		align-items: center;
-		gap: 1rem;
+		gap: 0.85rem;
 		flex-shrink: 0;
+	}
+
+	.deck-action-btns {
+		display: flex;
+		align-items: center;
+		gap: 0.5rem;
 	}
 
 	.mini-progress {

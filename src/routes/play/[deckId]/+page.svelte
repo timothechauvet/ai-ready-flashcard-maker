@@ -1,14 +1,13 @@
 <script lang="ts">
 	import { browser } from '$app/environment';
 	import { page } from '$app/stores';
-	import { getDeckById, getDeckDefinitionById, type Flashcard } from '$lib/deck_loader';
 	import { onMount, tick } from 'svelte';
 	import { fade } from 'svelte/transition';
 	import { base } from '$app/paths';
-	import { env } from '$env/dynamic/public';
 	import confetti from 'canvas-confetti';
-
-	const API_BASE = env.PUBLIC_API_URL || 'https://api.yasssf.com';
+	import { getOfflineDeck, type Flashcard } from '$lib/offline_store';
+	import { API_BASE, offlineState, type DeckDownloadTarget } from '$lib/offline_state.svelte';
+	import DownloadButton from '$lib/components/DownloadButton.svelte';
 
 	let deckId = $derived($page.params.deckId ?? '');
 
@@ -16,6 +15,8 @@
 	let cards = $state<Flashcard[]>([]);
 	let deckTitle = $state('');
 	let deckDescription = $state('');
+	let deckMeta = $state<DeckDownloadTarget | null>(null);
+	let loadedFromOffline = $state(false);
 	let isLoading = $state(true);
 	let loadError = $state('');
 	let activeIndices = $state<number[]>([]);
@@ -68,6 +69,9 @@
 	});
 
 	$effect(() => {
+		const activeId = deckId;
+		let cancelled = false;
+
 		// Reset state when deckId changes
 		isFlipped = false;
 		correctCount = 0;
@@ -78,40 +82,89 @@
 		displayActivePointer = 0;
 		isLoading = true;
 		loadError = '';
+		deckTitle = '';
+		deckDescription = '';
+		deckMeta = null;
+		loadedFromOffline = false;
 
-		let loadedDeck = getDeckDefinitionById(deckId);
-		let loadedCards = loadedDeck?.cards ?? getDeckById(deckId);
-		
-		if (loadedCards.length > 0) {
-			cards = loadedCards;
-			deckTitle = loadedDeck?.title ?? '';
-			deckDescription = loadedDeck?.description ?? '';
-			activeIndices = loadedCards.map((_, i) => i);
-			displayActivePointer = 0;
-			isLoading = false;
-		} else {
-			deckTitle = '';
-			deckDescription = '';
-			// Fetch from backend
-			fetch(`${API_BASE}/decks/${deckId}`)
-				.then(res => {
-					if (!res.ok) throw new Error('Deck not found');
-					return res.json();
-				})
-				.then(data => {
-					cards = data.cards || [];
-					deckTitle = data.title || '';
-					deckDescription = data.description || '';
-					activeIndices = cards.map((_, i) => i);
-					displayActivePointer = 0;
+		if (!browser || !activeId) return;
+
+		(async () => {
+			await offlineState.init();
+
+			// 1. Try local IndexedDB first for instant mobile loading & 100% offline play
+			const localDeck = await getOfflineDeck(activeId);
+			if (cancelled) return;
+
+			if (localDeck && localDeck.cards.length > 0) {
+				cards = localDeck.cards;
+				deckTitle = localDeck.title;
+				deckDescription = localDeck.description;
+				deckMeta = {
+					id: localDeck.id,
+					title: localDeck.title,
+					description: localDeck.description,
+					folder: localDeck.folder,
+					subfolder: localDeck.subfolder,
+					level: localDeck.level,
+					category: localDeck.category,
+					part: localDeck.part,
+					author: localDeck.author,
+					organization: localDeck.organization
+				};
+				loadedFromOffline = true;
+				activeIndices = cards.map((_, i) => i);
+				displayActivePointer = 0;
+				isLoading = false;
+				return;
+			}
+
+			// 2. Otherwise fetch from backend API
+			if (!navigator.onLine) {
+				loadError = 'This deck is not saved for offline use yet. Reconnect to download it.';
+				isLoading = false;
+				return;
+			}
+
+			try {
+				const res = await fetch(`${API_BASE}/decks/${encodeURIComponent(activeId)}`);
+				if (!res.ok) throw new Error('Deck not found');
+				const data = await res.json();
+				if (cancelled) return;
+
+				cards = Array.isArray(data.cards) ? data.cards : [];
+				deckTitle = data.title || '';
+				deckDescription = data.description || '';
+				deckMeta = {
+					id: data.id || activeId,
+					title: data.title || activeId,
+					description: data.description || `${cards.length} cards`,
+					folder: data.folder || 'Other',
+					subfolder: data.subfolder || '',
+					level: data.level || '',
+					category: data.category || 'general',
+					part: data.part ?? null,
+					author: data.author ?? null,
+					organization: data.organization ?? null
+				};
+				activeIndices = cards.map((_, i) => i);
+				displayActivePointer = 0;
+			} catch (err) {
+				if (cancelled) return;
+				console.error(err);
+				loadError = navigator.onLine
+					? 'Could not load deck. It may have been deleted or is unavailable.'
+					: 'This deck is not saved for offline use yet. Reconnect to download it.';
+			} finally {
+				if (!cancelled) {
 					isLoading = false;
-				})
-				.catch(err => {
-					console.error(err);
-					loadError = 'Could not load deck. It may have been deleted or is unavailable.';
-					isLoading = false;
-				});
-		}
+				}
+			}
+		})();
+
+		return () => {
+			cancelled = true;
+		};
 	});
 
 	const currentCardIndex = $derived(activeIndices[displayActivePointer] ?? -1);
@@ -330,7 +383,10 @@
 {:else if loadError}
 	<div class="card" style="max-width: 600px; margin: 0 auto; text-align: center; padding: 3rem 1.5rem;">
 		<h3 style="color: var(--danger-color);">{loadError}</h3>
-		<a href="{base}/explore" class="btn btn-primary" style="margin-top: 1.5rem;">Back to Explore</a>
+		<div style="display: flex; gap: 0.75rem; justify-content: center; flex-wrap: wrap; margin-top: 1.5rem;">
+			<a href="{base}/offline" class="btn btn-primary">Saved Decks</a>
+			<a href="{base}/explore" class="btn btn-secondary">Back to Explore</a>
+		</div>
 	</div>
 {:else if cards.length === 0}
 	<div class="card" style="max-width: 600px; margin: 0 auto; text-align: center; padding: 3rem 1.5rem;">
@@ -364,8 +420,8 @@
 {:else}
 	<div class="play-container animate-fade-in">
 		<!-- Top Bar Controls & Stats -->
-		<div class="top-bar" style="justify-content: center;">
-			<div style="display: flex; align-items: center; gap: 1rem;">
+		<div class="top-bar">
+			<div class="top-bar-left">
 				<button
 					class="action-btn icon-btn {isRandom ? 'icon-btn-active' : ''}"
 					onclick={toggleRandom}
@@ -385,6 +441,16 @@
 					<span class="score-correct">I know: {correctCount}</span>
 				</div>
 			</div>
+			{#if deckMeta}
+				<DownloadButton
+					mode="deck"
+					deck={deckMeta}
+					existingCards={cards}
+					label="Download"
+					savedLabel="Saved"
+					compact
+				/>
+			{/if}
 		</div>
 
 		<!-- Central Card Area -->
@@ -497,13 +563,16 @@
 			</div>
 		</div>
 
-		{#if deckTitle || deckDescription}
+		{#if deckTitle || deckDescription || loadedFromOffline}
 			<footer class="deck-meta-footer">
 				{#if deckTitle}
 					<span class="deck-meta-title">{deckTitle}</span>
 				{/if}
 				{#if deckDescription}
 					<span class="deck-meta-desc">{deckDescription}</span>
+				{/if}
+				{#if loadedFromOffline}
+					<span class="deck-meta-desc">Loaded from local offline storage</span>
 				{/if}
 			</footer>
 		{/if}
@@ -588,16 +657,24 @@
 		display: flex;
 		justify-content: space-between;
 		align-items: center;
-		padding: 0 0.5rem;
+		gap: 0.75rem;
+		flex-wrap: wrap;
+		padding: 0 0.25rem;
 	}
 
-
+	.top-bar-left {
+		display: flex;
+		align-items: center;
+		gap: 0.85rem;
+		flex-wrap: wrap;
+	}
 
 	.scoreboard-inline {
 		display: flex;
-		gap: 1.5rem;
-		font-size: 0.95rem;
+		gap: 1rem;
+		font-size: 0.9rem;
 		font-weight: 700;
+		flex-wrap: wrap;
 	}
 
 

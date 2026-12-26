@@ -2,42 +2,21 @@
 	import { base } from '$app/paths';
 	import { browser } from '$app/environment';
 	import { onMount } from 'svelte';
-	import { env } from '$env/dynamic/public';
 	import { fade } from 'svelte/transition';
-
-	const API_BASE = env.PUBLIC_API_URL || 'https://api.yasssf.com';
-
-	type DeckMeta = {
-		id: string;
-		title: string;
-		description: string;
-		author: string | null;
-		organization: string | null;
-		part: number | null;
-		card_count: number;
-	};
-
-	type CategoryGroup = {
-		category: string;
-		decks: DeckMeta[];
-	};
-
-	type SubfolderGroup = {
-		subfolder: string;
-		level: string;
-		categories: CategoryGroup[];
-		total_cards: number;
-	};
-
-	type FolderGroup = {
-		folder: string;
-		subfolders: SubfolderGroup[];
-		total_cards: number;
-	};
+	import {
+		buildCollectionsFromOfflineDecks,
+		getAllOfflineDecks,
+		type CategoryGroup,
+		type FolderGroup,
+		type SubfolderGroup
+	} from '$lib/offline_store';
+	import { API_BASE, flattenFolderDecks, offlineState } from '$lib/offline_state.svelte';
+	import DownloadButton from '$lib/components/DownloadButton.svelte';
 
 	let collections = $state<FolderGroup[]>([]);
 	let isLoading = $state(true);
 	let loadError = $state('');
+	let isOfflineFallback = $state(false);
 
 	// Navigation state
 	let selectedFolder = $state<string | null>(null);
@@ -134,33 +113,53 @@
 		selectedCategory = null;
 	}
 
+	function loadProgress(list: FolderGroup[]) {
+		if (!browser) return;
+		const nextMap: ProgressMap = {};
+		for (const folder of list) {
+			for (const sf of folder.subfolders) {
+				for (const cat of sf.categories) {
+					for (const deck of cat.decks) {
+						const raw = localStorage.getItem(`yasssf-progress:${deck.id}`);
+						const parsed = raw ? JSON.parse(raw) : null;
+						nextMap[deck.id] = {
+							correct: Math.min(deck.card_count, parsed?.correctCount ?? 0),
+							total: deck.card_count
+						};
+					}
+				}
+			}
+		}
+		progressMap = nextMap;
+	}
+
 	onMount(async () => {
+		await offlineState.init();
+
+		const loadOfflineFallback = async () => {
+			const saved = await getAllOfflineDecks();
+			collections = buildCollectionsFromOfflineDecks(saved);
+			isOfflineFallback = true;
+			loadProgress(collections);
+		};
+
+		if (browser && !navigator.onLine) {
+			await loadOfflineFallback();
+			isLoading = false;
+			return;
+		}
+
 		try {
 			const res = await fetch(`${API_BASE}/collections`);
 			if (!res.ok) throw new Error(`API error: ${res.status}`);
 			collections = await res.json();
-
-			if (browser) {
-				const nextMap: ProgressMap = {};
-				for (const folder of collections) {
-					for (const sf of folder.subfolders) {
-						for (const cat of sf.categories) {
-							for (const deck of cat.decks) {
-								const raw = localStorage.getItem(`yasssf-progress:${deck.id}`);
-								const parsed = raw ? JSON.parse(raw) : null;
-								nextMap[deck.id] = {
-									correct: Math.min(deck.card_count, parsed?.correctCount ?? 0),
-									total: deck.card_count
-								};
-							}
-						}
-					}
-				}
-				progressMap = nextMap;
-			}
-		} catch (e: any) {
+			loadProgress(collections);
+		} catch (e: unknown) {
 			console.error(e);
-			loadError = e.message;
+			await loadOfflineFallback();
+			if (collections.length === 0) {
+				loadError = (e as Error)?.message || 'Could not reach server.';
+			}
 		} finally {
 			isLoading = false;
 		}
@@ -172,21 +171,44 @@
 </svelte:head>
 
 <div class="card">
-	<div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 1rem;">
+	<div class="explore-header">
 		<div>
 			<h2>Flashcard Collections</h2>
-			<p class="text-muted">Browse community created decks and collections.</p>
+			<p class="text-muted">Browse community created decks or download them for offline study.</p>
 		</div>
-		<a href="{base}/upload" class="btn btn-primary">+ Import Deck</a>
+		<div class="explore-header-actions">
+			<a href="{base}/offline" class="btn btn-secondary">
+				Saved ({offlineState.totalSavedDecks})
+			</a>
+			<a href="{base}/upload" class="btn btn-primary">+ Import Deck</a>
+		</div>
 	</div>
+
+	{#if offlineState.lastError}
+		<div class="offline-alert" role="alert">
+			{offlineState.lastError}
+		</div>
+	{/if}
+
+	{#if isOfflineFallback}
+		<div class="offline-info-bar" role="status">
+			{#if collections.length > 0}
+				Showing your locally saved collections & decks (offline).
+			{:else}
+				You're offline and haven't downloaded any decks yet. Reconnect and tap <strong>Download</strong> on any deck or collection to study offline.
+			{/if}
+		</div>
+	{/if}
 
 	{#if isLoading}
 		<div style="padding: 3rem; text-align: center;">
 			<h3>Loading collections...</h3>
 		</div>
-	{:else if loadError}
-		<div style="padding: 3rem; text-align: center; color: var(--danger-color);">
-			<h3>Error loading collections: {loadError}</h3>
+	{:else if loadError && collections.length === 0}
+		<div style="padding: 3rem; text-align: center;">
+			<h3 style="color: var(--danger-color);">Could not load online collections</h3>
+			<p class="text-muted" style="margin: 0.5rem 0 1.25rem;">{loadError}</p>
+			<a href={`${base}/offline`} class="btn btn-primary">Open Offline Library</a>
 		</div>
 	{:else}
 		<!-- Breadcrumb -->
@@ -213,35 +235,50 @@
 		<!-- Level 0: Root — show all collections (each opens its overview page before running) -->
 		{#if !selectedFolder}
 			<div class="folder-grid" in:fade>
-				{#each namedCollections as folder}
+				{#each namedCollections as folder (folder.folder)}
 					{@const stats = getFolderStats(folder)}
-					<a href={`${base}/collections/${encodeURIComponent(folder.folder)}`} class="folder-tile">
-						<div class="folder-tile-icon">{folder.folder === 'German' ? '🇩🇪' : '📚'}</div>
-						<div class="folder-tile-info">
-							<h3>{folder.folder}</h3>
-							<p class="text-muted">
-								{#if folder.subfolders.some(sf => sf.level || sf.subfolder)}
-									{folder.subfolders.length} levels •
-								{/if}
-								{stats.deckCount} {stats.deckCount === 1 ? 'deck' : 'decks'} • {stats.total} cards
-							</p>
-						</div>
-						<div class="folder-tile-progress">
-							<div class="mini-progress-track">
-								<div class="mini-progress-fill" style={`width: ${stats.percent}%`}></div>
+					{@const folderTargets = flattenFolderDecks(folder)}
+					<div class="folder-tile">
+						<a
+							href={`${base}/collections/${encodeURIComponent(folder.folder)}`}
+							class="folder-tile-main"
+						>
+							<div class="folder-tile-icon">{folder.folder === 'German' ? '🇩🇪' : '📚'}</div>
+							<div class="folder-tile-info">
+								<h3>{folder.folder}</h3>
+								<p class="text-muted">
+									{#if folder.subfolders.some(sf => sf.level || sf.subfolder)}
+										{folder.subfolders.length} levels •
+									{/if}
+									{stats.deckCount} {stats.deckCount === 1 ? 'deck' : 'decks'} • {stats.total} cards
+								</p>
 							</div>
-							<span class="folder-percent">{stats.percent}%</span>
+							<div class="folder-tile-progress">
+								<div class="mini-progress-track">
+									<div class="mini-progress-fill" style={`width: ${stats.percent}%`}></div>
+								</div>
+								<span class="folder-percent">{stats.percent}%</span>
+							</div>
+							<div class="folder-tile-arrow" aria-hidden="true">›</div>
+						</a>
+						<div class="folder-tile-download">
+							<DownloadButton
+								mode="batch"
+								batchKey={`collection:${folder.folder}`}
+								batchTargets={folderTargets}
+								label="Download"
+								compact
+							/>
 						</div>
-						<div class="folder-tile-arrow">›</div>
-					</a>
+					</div>
 				{/each}
 
 				{#if otherDecks.length > 0}
 					<div class="other-decks-section">
 						<h3 style="margin: 1.5rem 0 0.75rem;">Community & Public Decks</h3>
-						{#each otherDecks as deck}
+						{#each otherDecks as deck (deck.id)}
 							<div class="legacy-deck-card">
-								<div>
+								<div class="legacy-deck-info">
 									<h3 style="margin-bottom: 0.25rem;">{deck.title}</h3>
 									<p class="text-muted" style="font-size: 0.875rem;">{deck.description}</p>
 									{#if deck.author || deck.organization}
@@ -250,7 +287,14 @@
 										</p>
 									{/if}
 								</div>
-								<a href={`${base}/play/${deck.id}`} class="btn btn-primary">Play Deck</a>
+								<div class="legacy-deck-actions">
+									<DownloadButton
+										mode="deck"
+										deck={{ ...deck, folder: 'Other' }}
+										compact
+									/>
+									<a href={`${base}/play/${deck.id}`} class="btn btn-primary">Play Deck</a>
+								</div>
 							</div>
 						{/each}
 					</div>
@@ -320,7 +364,20 @@
 									<div class="mini-progress-fill" style={`width: ${Math.round(((progressMap[deck.id]?.correct ?? 0) / deck.card_count) * 100)}%`}></div>
 								</div>
 							</div>
-							<a href={`${base}/play/${deck.id}`} class="btn btn-primary">Play</a>
+							<div class="deck-row-btns">
+								<DownloadButton
+									mode="deck"
+									deck={{
+										...deck,
+										folder: selectedFolder || 'Other',
+										subfolder: currentSubfolder?.subfolder || '',
+										level: currentSubfolder?.level || '',
+										category: currentCategory.category
+									}}
+									compact
+								/>
+								<a href={`${base}/play/${deck.id}`} class="btn btn-primary">Play</a>
+							</div>
 						</div>
 					</div>
 				{/each}
@@ -330,6 +387,42 @@
 </div>
 
 <style>
+	.explore-header {
+		display: flex;
+		justify-content: space-between;
+		align-items: center;
+		gap: 1rem;
+		flex-wrap: wrap;
+		margin-bottom: 1rem;
+	}
+
+	.explore-header-actions {
+		display: flex;
+		align-items: center;
+		gap: 0.5rem;
+		flex-wrap: wrap;
+	}
+
+	.offline-alert {
+		background: #fee2e2;
+		color: #b91c1c;
+		border: 1px solid #fca5a5;
+		border-radius: 0.65rem;
+		padding: 0.7rem 0.9rem;
+		margin-bottom: 1rem;
+		font-size: 0.85rem;
+	}
+
+	.offline-info-bar {
+		background: var(--surface-color);
+		color: var(--accent-color);
+		border: 1px solid var(--border-color);
+		border-radius: 0.65rem;
+		padding: 0.75rem 1rem;
+		margin-bottom: 1rem;
+		font-size: 0.88rem;
+	}
+
 	/* Breadcrumb */
 	.breadcrumb {
 		display: flex;
@@ -378,7 +471,32 @@
 		gap: 0.75rem;
 	}
 
-	.folder-tile,
+	.folder-tile {
+		display: flex;
+		align-items: center;
+		gap: 0.75rem;
+		padding: 1rem 1.25rem;
+		background: white;
+		border: 1px solid var(--border-color);
+		border-radius: 1rem;
+		transition: transform 0.15s ease, box-shadow 0.15s ease, border-color 0.15s ease;
+		width: 100%;
+	}
+
+	.folder-tile-main {
+		display: flex;
+		align-items: center;
+		gap: 1rem;
+		flex: 1;
+		min-width: 0;
+		text-align: left;
+		color: inherit;
+	}
+
+	.folder-tile-download {
+		flex-shrink: 0;
+	}
+
 	.subfolder-tile,
 	.category-tile {
 		display: flex;
@@ -482,6 +600,12 @@
 		min-width: 100px;
 	}
 
+	.deck-row-btns {
+		display: flex;
+		align-items: center;
+		gap: 0.5rem;
+	}
+
 	/* Legacy public decks */
 	.other-decks-section {
 		display: flex;
@@ -496,8 +620,21 @@
 		display: flex;
 		justify-content: space-between;
 		align-items: center;
+		gap: 1rem;
 		background: white;
 		transition: transform 0.2s ease, box-shadow 0.2s ease;
+	}
+
+	.legacy-deck-info {
+		flex: 1;
+		min-width: 0;
+	}
+
+	.legacy-deck-actions {
+		display: flex;
+		align-items: center;
+		gap: 0.5rem;
+		flex-shrink: 0;
 	}
 
 	.legacy-deck-card:hover {
@@ -529,7 +666,22 @@
 	}
 
 	@media (max-width: 640px) {
-		.folder-tile,
+		.folder-tile {
+			flex-direction: column;
+			align-items: stretch;
+		}
+
+		.folder-tile-main {
+			flex-wrap: wrap;
+		}
+
+		.folder-tile-download {
+			display: flex;
+			justify-content: flex-end;
+			padding-top: 0.25rem;
+			border-top: 1px solid var(--border-color);
+		}
+
 		.subfolder-tile,
 		.category-tile {
 			flex-wrap: wrap;
@@ -540,6 +692,15 @@
 			width: 100%;
 		}
 
+		.legacy-deck-card {
+			flex-direction: column;
+			align-items: stretch;
+		}
+
+		.legacy-deck-actions {
+			justify-content: flex-end;
+		}
+
 		.deck-row {
 			flex-direction: column;
 			align-items: stretch;
@@ -547,6 +708,10 @@
 
 		.deck-row-actions {
 			align-items: stretch;
+		}
+
+		.deck-row-btns {
+			justify-content: flex-end;
 		}
 	}
 </style>

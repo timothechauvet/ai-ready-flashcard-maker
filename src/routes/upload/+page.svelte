@@ -3,6 +3,7 @@
 	import { onMount } from 'svelte';
 	import { base } from '$app/paths';
 	import { env } from '$env/dynamic/public';
+	import { offlineState } from '$lib/offline_state.svelte';
 
 	const API_BASE = env.PUBLIC_API_URL || 'https://api.yasssf.com';
 
@@ -286,6 +287,16 @@ Topic: `;
 		<p class="text-muted">
 			Upload a single YAML deck or click <strong>+</strong> to group multiple decks into a collection (max 2MB total).
 		</p>
+
+		{#if !offlineState.isOnline}
+			<div
+				role="status"
+				style="background: #fef3c7; color: #92400e; border: 1px solid #fcd34d; padding: 0.85rem 1rem; border-radius: 0.5rem; margin-top: 1rem; font-size: 0.9rem;"
+			>
+				You are currently offline. Uploading new decks requires an internet connection — you can still
+				study your <a href={`${base}/offline`} style="color: #78350f; text-decoration: underline; font-weight: 700;">saved decks</a>.
+			</div>
+		{/if}
 
 		{#if errorMsg}
 			<div
