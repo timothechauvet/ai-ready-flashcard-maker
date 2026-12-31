@@ -204,6 +204,9 @@ async def lifespan(app: FastAPI):
 app = FastAPI(
     title="YASSSF API",
     version="1.0.0",
+    docs_url=None,
+    redoc_url=None,
+    openapi_url=None,
     lifespan=lifespan,
 )
 
